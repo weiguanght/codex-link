@@ -2,14 +2,16 @@
 import hashlib
 import ipaddress
 import json
+import mimetypes
 import os
 from pathlib import Path
 import socket
 import ssl
+import stat
 import subprocess
 import threading
 import uuid
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 from bridge.auth import Auth
 from bridge.httpd import GatewayServer, Handler
@@ -24,6 +26,7 @@ from . import workspace_http
 from .settings import CodexSettings
 from . import settings_http
 from . import native_http
+from . import file_transfers
 
 
 def certificate(directory):
@@ -76,6 +79,39 @@ class DeviceAuth(Auth):
 
 
 class LinkHandler(Handler):
+    def download(self, bridge, thread_id, artifact_id):
+        try:
+            artifact = bridge.artifact(thread_id, artifact_id)
+        except KeyError:
+            return self.output(404, {'error': '文件不存在或不属于此会话'})
+        descriptor = os.open(artifact['path'], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(descriptor, 'rb') as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode): raise ValueError('仅支持下载普通文件')
+            if info.st_size > file_transfers.FILE_BYTES:
+                return self.output(413, {'error': '文件超过 100 MiB，无法下载'})
+            self.send_response(200)
+            self.headers_common()
+            mime = mimetypes.guess_type(artifact['name'])[0] if artifact['image'] else 'application/octet-stream'
+            self.send_header('Content-Type', mime or 'application/octet-stream')
+            self.send_header('Content-Length', str(info.st_size))
+            disposition = 'inline' if artifact['image'] else 'attachment'
+            self.send_header('Content-Disposition', disposition + "; filename*=UTF-8''" + quote(artifact['name'], safe=''))
+            self.end_headers()
+            remaining = info.st_size
+            try:
+                while remaining:
+                    chunk = stream.read(min(256 * 1024, remaining))
+                    if not chunk:
+                        self.close_connection = True
+                        return
+                    self.wfile.write(chunk)
+                    remaining -= len(chunk)
+            except OSError:
+                # Headers are already sent. Close rather than append a JSON
+                # error to the file; the client will reject a short transfer.
+                self.close_connection = True
+
     def client(self):
         # Direct TLS only. Never honor spoofed X-Forwarded-For / CF headers.
         ip = ipaddress.ip_address(self.client_address[0])
@@ -84,6 +120,8 @@ class LinkHandler(Handler):
 
     def handle_method(self, write):
         path = urlsplit(self.path).path
+        if file_transfers.handle_upload(self, write, path):
+            return
         if native_http.handle(self, write, path):
             return
         if settings_http.handle(self, write, path):

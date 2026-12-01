@@ -46,6 +46,34 @@ final class NativeFlows: XCTestCase {
         revealRequest(app, report, earlier: true)
         XCTAssertTrue(report.waitForExistence(timeout: 10), "Missing fixture response: " + text)
     }
+    func testMessageEditConfirmationAndErrors() throws {
+        continueAfterFailure = false
+        let app = XCUIApplication(bundleIdentifier: "local.codex.link")
+        for key in ["PORT", "PIN", "ID"] {
+            app.launchEnvironment["LINK_SMOKE_" + key] = ProcessInfo.processInfo.environment["LINK_SMOKE_" + key]
+        }
+        app.launchEnvironment["LINK_SMOKE_UI"] = "1"
+        app.launchArguments = ["-AppleLanguages", "(zh-Hans)", "-AppleLocale", "zh_CN"]
+        app.launch()
+        let session = app.buttons["native.home.session.00000000-0000-0000-0000-000000000002"]
+        XCTAssertTrue(session.waitForExistence(timeout: 40)); session.tap()
+        let edit = app.buttons["编辑消息"].firstMatch
+        revealRequest(app, edit, earlier: true); edit.tap()
+        let text = app.textViews["native.message.edit.text"]
+        XCTAssertTrue(text.waitForExistence(timeout: 10)); text.tap()
+        text.typeText("Synthetic rejected edit")
+        XCTAssertTrue((text.value as? String ?? "").contains("Synthetic rejected edit"))
+        app.buttons["native.message.edit.confirm"].tap()
+        XCTAssertTrue(app.alerts["消息操作未完成"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.alerts.staticTexts["Synthetic edit rejection"].exists)
+        app.alerts.buttons["好"].tap()
+        text.tap()
+        text.typeText("Mobile edit confirmed")
+        XCTAssertTrue((text.value as? String ?? "").contains("Mobile edit confirmed"))
+        app.buttons["native.message.edit.confirm"].tap()
+        waitUntilGone(text)
+        XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "Mobile edit confirmed")).firstMatch.waitForExistence(timeout: 10))
+    }
     func testMobileApprovalsAndAgentAnswers() throws {
         continueAfterFailure = false
         let app = XCUIApplication(bundleIdentifier: "local.codex.link")

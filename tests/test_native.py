@@ -55,7 +55,7 @@ class NativeHTTPTests(unittest.TestCase):
         self.assertEqual(self.request(path)[0], 401)
         code, value, _ = self.request(path, headers=self.authenticate())
         self.assertEqual(code, 200); self.assertEqual(value['apiVersion'], 1)
-        self.assertEqual(value['limits']['attachmentBytes'], 20*1024*1024)
+        self.assertEqual(value['limits']['attachmentBytes'], 100*1024*1024)
         self.assertEqual(self.calls, [])
         self.assertEqual(self.request('/api/native/v2/bootstrap', headers={'Cookie': self.cookie})[0], 404)
 

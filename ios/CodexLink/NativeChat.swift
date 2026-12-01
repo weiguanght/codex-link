@@ -627,34 +627,69 @@ struct NativeMessageAction: View {
     @State private var text = ""
     @State private var fork = false
     @State private var busy = false
+    @State private var loading = true
+    @State private var showError = false
+    @State private var sourceCursor = ""
     @State private var error = ""
     @State private var attempt: (payload: JSONValue, id: String)?
+    private var requiresFork: Bool {
+        chat.meta["messageEditInPlace"] == .bool(false) ||
+        (!chat.meta["latestUserTurnId"].string.isEmpty && chat.meta["latestUserTurnId"].string != row.turnId)
+    }
     var body: some View {
         NavigationStack {
             Form {
-                if row.editable == true { Section("消息内容") { TextEditor(text: $text).frame(minHeight: 200); Toggle("在新分支中继续", isOn: $fork) } }
-                Section { Text(row.editable == true ? "编辑会回退并重新发送该位置之后的任务；可以选择保留原对话，创建新分支。" : "创建此消息位置的分支，原对话会保留。").font(.footnote).foregroundStyle(.secondary); NativeNotice(text: error, isError: true) }
+                if row.editable == true { Section("消息内容") {
+                    TextEditor(text: $text).frame(minHeight: 200).disabled(busy || loading).accessibilityIdentifier("native.message.edit.text")
+                    Toggle("在新分支中继续", isOn: $fork).disabled(busy || requiresFork).accessibilityIdentifier("native.message.edit.fork")
+                    if requiresFork { Text("较早的消息或旧版历史会在新分支中编辑，保留原对话。").font(.caption).foregroundStyle(.secondary) }
+                } }
+                if loading { ProgressView("正在读取完整消息…") }
+                Section { Text(row.editable == true ? "编辑会回退并重新发送该位置之后的任务；不会撤销已修改的本地文件。可以选择保留原对话，创建新分支。" : "创建此消息位置的分支，原对话会保留。").font(.footnote).foregroundStyle(.secondary); NativeNotice(text: error, isError: true) }
             }.navigationTitle(row.editable == true ? "编辑消息" : "创建分支").navigationBarTitleDisplayMode(.inline)
-                .toolbar { ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() }.disabled(busy) }; ToolbarItem(placement: .confirmationAction) { Button("确认") { Task { await submit() } }.disabled(busy || (row.editable == true && text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)) } }
-                .onAppear { text = chat.rowText(row) }.interactiveDismissDisabled(busy)
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() }.disabled(busy) }
+                    ToolbarItem(placement: .confirmationAction) {
+                        if busy { ProgressView().accessibilityLabel("正在提交消息操作") }
+                        else { Button("确认") { Task { await submit() } }.disabled(loading || !chat.connected || row.turnRunning || (row.editable == true && text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)).accessibilityIdentifier("native.message.edit.confirm") }
+                    }
+                }
+                .task {
+                    sourceCursor = chat.cursor(for: row)
+                    fork = requiresFork
+                    do {
+                        if row.editable == true {
+                            while chat.rowHasMore(row) {
+                                if chat.rowText(row).count > 100000 { throw LinkError.message("此消息超过 100000 字，无法编辑") }
+                                try await chat.expand(row)
+                            }
+                        }
+                        text = chat.rowText(row); loading = false
+                    } catch { self.error = error.localizedDescription; showError = true }
+                }
+                .alert("消息操作未完成", isPresented: $showError) { Button("好", role: .cancel) {} } message: { Text(error) }
+                .interactiveDismissDisabled(busy)
         }
     }
     private func submit() async {
+        guard !busy, !loading else { return }
         busy = true; error = ""; defer { busy = false }
         do {
-            var fields = ["action": string(row.editable == true ? fork ? "edit-fork" : "edit" : "fork"), "key": string(chatCursor), "version": row.version, "text": string(text)]
+            var fields = ["action": string(row.editable == true ? (fork || requiresFork) ? "edit-fork" : "edit" : "fork"), "key": string(chatCursor), "version": row.version, "text": string(text)]
             let payload = json(fields)
             if attempt?.payload != payload { attempt = (payload, UUID().uuidString.lowercased()) }
             fields["id"] = string(attempt!.id)
-            let result = try await chat.action("message-action", body: json(fields))
-            if result["status"].string == "unknown" { error = "结果未确认，请刷新检查，不要重复创建。"; return }
+            let result = try await chat.messageAction(json(fields))
+            guard ["accepted", "created"].contains(result["status"].string) else { throw LinkError.message("结果未确认，请刷新检查，不要重复提交。") }
+            if result["id"].string == chat.session?.id && result["host"].string == chat.session?.host { dismiss(); return }
             await workspace.load()
-            if let target = workspace.sessions.first(where: { $0.id == result["id"].string && $0.host == result["host"].string }) {
-                if !result["draft"].string.isEmpty { chat.preserveDraft(result["draft"].string, for: target) }
-                workspace.selected = target
-            }
+            let target: LinkSession
+            if let listed = workspace.sessions.first(where: { $0.id == result["id"].string && $0.host == result["host"].string }) { target = listed }
+            else { target = try await chat.api.request("/api/session-meta/\(result["id"].string)", query: ["host": result["host"].string]) }
+            if !result["draft"].string.isEmpty { chat.preserveDraft(result["draft"].string, for: target) }
+            workspace.selected = target
             dismiss()
-        } catch { self.error = error.localizedDescription }
+        } catch { self.error = error.localizedDescription; showError = true }
     }
-    private var chatCursor: String { chat.cursor(for: row) }
+    private var chatCursor: String { sourceCursor }
 }

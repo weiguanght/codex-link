@@ -363,9 +363,9 @@ struct NativeWorkspaceBrowser: View {
         do {
             for url in urls {
                 let access = url.startAccessingSecurityScopedResource(); defer { if access { url.stopAccessingSecurityScopedResource() } }
-                let data = try Data(contentsOf: url)
-                guard data.count <= 20 * 1024 * 1024 else { throw LinkError.message("单个文件不能超过 20 MiB") }
-                _ = try await model.api.upload("/api/native/v1/threads/\(model.session.id)/workspace/import", query: ["host": model.session.host, "directory": directory, "name": url.lastPathComponent], data: data)
+                let size = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
+                guard size > 0, size <= 100 * 1024 * 1024 else { throw LinkError.message("单个文件需为 1 字节至 100 MiB") }
+                _ = try await model.api.upload("/api/native/v1/threads/\(model.session.id)/workspace/import", query: ["host": model.session.host, "directory": directory, "name": url.lastPathComponent], file: url)
             }
             await model.loadFiles(directory: directory, query: query, sort: sort, descending: descending, includeHidden: showHidden)
         } catch { model.openError = error.localizedDescription }

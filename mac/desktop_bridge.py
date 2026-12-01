@@ -9,6 +9,7 @@ from bridge.ipc import DesktopIPC, IPCError
 from bridge.model import ordered_turns
 from bridge.service import Bridge
 from .settings_rpc import SettingsRPC
+from .artifacts import LocalArtifacts
 
 LOG = logging.getLogger(__name__)
 STREAM_VERSIONS = (11, 13)
@@ -45,7 +46,7 @@ class LocalDesktopIPC(DesktopIPC):
             raise
 
 
-class DesktopBridge(Bridge):
+class DesktopBridge(LocalArtifacts, Bridge):
     def __init__(self, *args, waiting_for_shared_desktop=False, **kwargs):
         super().__init__(*args, **kwargs)
         self.ipc = LocalDesktopIPC(self.ipc.path, self._event, self._disconnected,

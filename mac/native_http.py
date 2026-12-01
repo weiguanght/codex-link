@@ -5,6 +5,7 @@ from bridge.store import StoreUnavailable
 from bridge.remote import RemoteUnavailable
 from .history_catalog import HistoryUnavailable
 from .workspace_reader import WorkspaceReader, WorkspaceConflictError
+from .file_transfers import FILE_BYTES
 
 ROOT = '/api/native/v1'
 THREAD = re.compile(r'^/api/native/v1/threads/([0-9a-f-]{36})/(timeline|changes|detail|process|usage)$')
@@ -38,7 +39,8 @@ def handle(handler, write, path):
         if path == ROOT + '/bootstrap':
             result = {'apiVersion': 1, 'client': 'codex-link-native',
                       'features': {'workspace': True, 'timeline': True, 'codexSettings': handler.server.codex_settings is not None},
-                      'limits': {'sessionPage': 100, 'timelinePage': 100, 'attachmentBytes': 20 * 1024 * 1024},
+                      'limits': {'sessionPage': 100, 'timelinePage': 100, 'attachmentBytes': FILE_BYTES,
+                                 'downloadBytes': FILE_BYTES, 'importBytes': FILE_BYTES},
                       'transport': 'cursor-poll', 'threadWrites': '/api/sessions/{id}/{action}',
                       'settings': '/api/codex-settings', 'projects': '/api/workspace/projects'}
         else:
@@ -60,11 +62,9 @@ def handle(handler, write, path):
                         if handler.headers.get('Transfer-Encoding') or handler.headers.get_content_type() != 'application/octet-stream':
                             raise ValueError('导入请求格式无效')
                         lengths = handler.headers.get_all('Content-Length', [])
-                        if len(lengths) != 1 or not lengths[0].isdigit() or not 0 < int(lengths[0]) <= 20 * 1024 * 1024:
-                            raise ValueError('导入文件需为 1 字节至 20 MiB')
-                        data = handler.rfile.read(int(lengths[0]))
-                        if len(data) != int(lengths[0]): raise ValueError('导入文件传输不完整')
-                        result = reader.import_file(value('directory'), value('name'), data)
+                        if len(lengths) != 1 or not lengths[0].isdigit() or not 0 < int(lengths[0]) <= FILE_BYTES:
+                            raise ValueError('导入文件需为 1 字节至 100 MiB')
+                        result = reader.import_stream(value('directory'), value('name'), handler.rfile, int(lengths[0]))
                     else:
                         body = handler.read_json()
                         result = reader.save(body.get('path'), body.get('text'), body.get('revision'))

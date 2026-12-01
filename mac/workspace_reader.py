@@ -2,6 +2,7 @@
 import codecs
 import contextlib
 import hashlib
+import io
 import os
 from pathlib import Path
 import selectors
@@ -10,6 +11,7 @@ import subprocess
 import time
 import threading
 import uuid
+from .file_transfers import FILE_BYTES, copy_transfer
 
 PREVIEW_BYTES = 128 * 1024
 GIT_BYTES = 1024 * 1024
@@ -196,10 +198,14 @@ class WorkspaceReader:
         return {'path': path, 'text': text, 'bytes': len(data), 'revision': hashlib.sha256(data).hexdigest(), 'truncated': False, 'previewable': True}
 
     def import_file(self, directory, name, data):
+        if not isinstance(data, bytes): raise ValueError('导入数据无效')
+        return self.import_stream(directory, name, io.BytesIO(data), len(data))
+
+    def import_stream(self, directory, name, source, size):
         if not isinstance(name, str) or not name or name in ('.', '..') or '/' in name or '\\' in name or '\x00' in name or name.startswith('.'):
             raise ValueError('导入文件名无效')
-        if not isinstance(data, bytes) or not data or len(data) > 20 * 1024 * 1024:
-            raise ValueError('导入文件需为 1 字节至 20 MiB')
+        if not 0 < size <= FILE_BYTES:
+            raise ValueError('导入文件需为 1 字节至 100 MiB')
         with self.opened(directory, directory=True) as parent:
             descriptor = None
             created = False
@@ -208,17 +214,17 @@ class WorkspaceReader:
                 created = True
                 with os.fdopen(descriptor, 'wb') as stream:
                     descriptor = None
-                    stream.write(data); stream.flush(); os.fsync(stream.fileno())
+                    copy_transfer(source, stream, size); stream.flush(); os.fsync(stream.fileno())
             except FileExistsError:
                 raise WorkspaceReadError('目标文件已存在，不会覆盖') from None
-            except OSError:
+            except (OSError, ValueError):
                 if created:
                     try: os.unlink(name, dir_fd=parent)
                     except OSError: pass
                 raise
             finally:
                 if descriptor is not None: os.close(descriptor)
-        return {'path': (directory + '/' if directory else '') + name, 'bytes': len(data)}
+        return {'path': (directory + '/' if directory else '') + name, 'bytes': size}
 
     def git(self, *args, overrides=()):
         # A repo can configure executable filters as well as external diffs.

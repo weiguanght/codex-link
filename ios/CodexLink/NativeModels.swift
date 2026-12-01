@@ -551,6 +551,22 @@ final class ChatModel: ObservableObject {
         guard !readOnly, let target = session else { throw LinkError.message("当前为只读历史") }
         return try await api.value(actionPath(action, for: target), query: ["host": target.host], body: body)
     }
+    func messageAction(_ body: JSONValue) async throws -> JSONValue {
+        guard connected, let target = session else { throw LinkError.message("请先连接会话，再编辑或创建分支") }
+        let token = generation
+        let result = try await action("message-action", body: body)
+        guard isCurrent(target, generation: token) else { throw CancellationError() }
+        if result["status"].string == "accepted" && result["id"].string == target.id {
+            do {
+                let page: TimelinePage = try await api.request(path("timeline", for: target), query: params(for: target))
+                if isCurrent(target, generation: token) { apply(page, replace: true) }
+            } catch {
+                // The edit succeeded. A read failure must not invite resending it.
+                if isCurrent(target, generation: token) { pollingError = error.localizedDescription }
+            }
+        }
+        return result
+    }
     func reconnect() async throws { _ = try await action("reconnect", body: json(["activate": .bool(true)])) }
     func stop() async throws { _ = try await action("stop") }
     func send(mode: String? = nil) async {
@@ -623,11 +639,10 @@ final class ChatModel: ObservableObject {
         let token = generation
         let access = url.startAccessingSecurityScopedResource(); defer { if access { url.stopAccessingSecurityScopedResource() } }
         let size = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
-        guard size > 0, size <= 20 * 1024 * 1024 else { throw LinkError.message("附件需为 1 字节至 20 MB") }
-        let data = try Data(contentsOf: url)
+        guard size > 0, size <= 100 * 1024 * 1024 else { throw LinkError.message("附件需为 1 字节至 100 MiB") }
         let id = UUID().uuidString.lowercased()
         let filename = name ?? url.lastPathComponent
-        let result = try await api.upload("/api/sessions/\(target.id)/uploads", query: ["host": target.host, "id": id, "name": filename], data: data)
+        let result = try await api.upload("/api/sessions/\(target.id)/uploads", query: ["host": target.host, "id": id, "name": filename], file: url)
         guard token == generation else { return }
         let attachment = result["attachment"] == .null ? result : result["attachment"]
         draft.attachments.append(PendingAttachment(id: attachment["id"].string.isEmpty ? id : attachment["id"].string, name: filename, size: size))

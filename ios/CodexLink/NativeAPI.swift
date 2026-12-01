@@ -161,19 +161,45 @@ final class NativeAPI: ObservableObject {
         let (bytes, _) = try await transport.nativeRequest(path, query: query, cookie: cookie, csrf: csrf, payload: data, contentType: "application/octet-stream")
         return try JSONDecoder().decode(JSONValue.self, from: bytes)
     }
+    func upload(_ path: String, query: [String: String], file: URL) async throws -> JSONValue {
+        guard let transport, let cookie else { throw LinkError.message("尚未连接 Mac") }
+        var request = try transport.nativeURLRequest(path, query: query, cookie: cookie, csrf: csrf)
+        request.httpMethod = "POST"; request.timeoutInterval = 120
+        request.setValue(transport.base.absoluteString, forHTTPHeaderField: "Origin")
+        request.setValue(csrf, forHTTPHeaderField: "X-CSRF-Token")
+        request.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
+        let (data, response) = try await transport.transferSession.upload(for: request, fromFile: file)
+        guard let http = response as? HTTPURLResponse else { throw LinkError.message("网关响应格式无效") }
+        guard (200..<300).contains(http.statusCode) else { throw transport.nativeResponseError(http, data: data) }
+        guard data.count <= 24 * 1024 * 1024 else { throw LinkError.message("上传响应超过 24 MiB") }
+        return try JSONDecoder().decode(JSONValue.self, from: data)
+    }
     func download(_ path: String, query: [String: String], name: String) async throws -> URL {
         guard let transport, let cookie else { throw LinkError.message("尚未连接 Mac") }
-        let (bytes, _) = try await transport.nativeRequest(path, query: query, cookie: cookie, csrf: csrf)
+        var request = try transport.nativeURLRequest(path, query: query, cookie: cookie, csrf: csrf)
+        request.timeoutInterval = 120
+        request.setValue("application/octet-stream", forHTTPHeaderField: "Accept")
+        let (temporary, response) = try await transport.transferSession.download(for: request)
+        defer { try? FileManager.default.removeItem(at: temporary) }
+        guard let http = response as? HTTPURLResponse else { throw LinkError.message("网关响应格式无效") }
+        if !(200..<300).contains(http.statusCode) {
+            let stream = try FileHandle(forReadingFrom: temporary)
+            defer { try? stream.close() }
+            let bytes = try stream.read(upToCount: 64 * 1024) ?? Data()
+            throw transport.nativeResponseError(http, data: bytes)
+        }
+        try Task.checkCancellation()
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         let file = folder.appendingPathComponent(URL(fileURLWithPath: name).lastPathComponent.isEmpty ? "download" : URL(fileURLWithPath: name).lastPathComponent)
-        try bytes.write(to: file, options: .atomic); return file
+        do { try FileManager.default.moveItem(at: temporary, to: file); return file }
+        catch { try? FileManager.default.removeItem(at: folder); throw error }
     }
 }
 
 extension PinnedAPI {
-    func nativeRequest(_ path: String, query: [String: String] = [:], cookie: LinkCookie, csrf: String,
-                       payload: Data? = nil, contentType: String = "application/json") async throws -> (Data, HTTPURLResponse) {
+    func nativeURLRequest(_ path: String, query: [String: String] = [:], cookie: LinkCookie, csrf: String,
+                          payload: Data? = nil, contentType: String = "application/json") throws -> URLRequest {
         guard path.hasPrefix("/api/"), !path.contains(".."), !path.contains("?") else { throw LinkError.message("接口路径无效") }
         var components = URLComponents(url: base, resolvingAgainstBaseURL: false)!
         components.path = path
@@ -189,12 +215,21 @@ extension PinnedAPI {
             request.setValue(csrf, forHTTPHeaderField: "X-CSRF-Token")
             request.setValue(contentType, forHTTPHeaderField: "Content-Type")
         }
+        return request
+    }
+    func nativeResponseError(_ http: HTTPURLResponse, data: Data) -> LinkError {
+        let error = try? JSONDecoder().decode(JSONValue.self, from: data)
+        return .message(error?["error"].string.isEmpty == false ? error!["error"].string : "网关请求失败（\(http.statusCode)）")
+    }
+    func nativeRequest(_ path: String, query: [String: String] = [:], cookie: LinkCookie, csrf: String,
+                       payload: Data? = nil, contentType: String = "application/json") async throws -> (Data, HTTPURLResponse) {
+        let request = try nativeURLRequest(path, query: query, cookie: cookie, csrf: csrf, payload: payload, contentType: contentType)
         let (data, response) = try await session.data(for: request)
-        guard let http = response as? HTTPURLResponse, data.count <= 24 * 1024 * 1024 else { throw LinkError.message("响应过大或格式无效") }
+        guard let http = response as? HTTPURLResponse else { throw LinkError.message("网关响应格式无效") }
         guard (200..<300).contains(http.statusCode) else {
-            let error = try? JSONDecoder().decode(JSONValue.self, from: data)
-            throw LinkError.message(error?["error"].string.isEmpty == false ? error!["error"].string : "网关请求失败（\(http.statusCode)）")
+            throw nativeResponseError(http, data: data)
         }
+        guard data.count <= 24 * 1024 * 1024 else { throw LinkError.message("JSON 响应超过 24 MiB，请缩小读取范围") }
         return (data, http)
     }
     func json<T: Decodable>(_ path: String, query: [String: String] = [:], cookie: LinkCookie, csrf: String,

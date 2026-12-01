@@ -1,6 +1,8 @@
 """Project the shared App Server's thread events onto the gateway timeline."""
 import logging
+import copy
 import re
+import time
 import unicodedata
 import uuid
 
@@ -13,6 +15,7 @@ from bridge.timeline import timestamp_ms
 from .shared_rpc import RPCRejected, SharedRPC
 from .desktop_store import SharedDesktopSessionStore
 from .session_delete import backup_conversation, record_shared_deletion
+from .artifacts import LocalArtifacts
 
 LOG = logging.getLogger(__name__)
 DELTAS = {
@@ -38,6 +41,7 @@ def thread_state(thread, history):
         'cwd': thread.get('cwd'), 'latestModel': thread.get('model'),
         'latestReasoningEffort': thread.get('reasoningEffort'),
         'modelProvider': thread.get('modelProvider'),
+        'historyMode': thread.get('historyMode'),
         'threadRuntimeStatus': thread.get('status') or {'type': 'notLoaded'},
         'turns': [as_turn(row) for row in reversed(history['data'])],
         'turnsPagination': {'hasLoadedOldest': not history.get('nextCursor')},
@@ -99,7 +103,7 @@ def update_event(state, method, params):
     return True
 
 
-class SharedDesktopBridge(Bridge):
+class SharedDesktopBridge(LocalArtifacts, Bridge):
     shared_desktop = True
 
     def __init__(self, codex_home, data_dir, desktop):
@@ -129,7 +133,10 @@ class SharedDesktopBridge(Bridge):
                 if method not in DELTAS and not request_event:
                     session.shared_events.append((method, params))
             elif session.connected:
-                if method in ('thread/closed', 'thread/archived', 'thread/deleted'):
+                if method == 'thread/reverted':
+                    session.saved_view = None
+                    self._invalidate(session, '会话历史已回退，正在重新读取。')
+                elif method in ('thread/closed', 'thread/archived', 'thread/deleted'):
                     self._invalidate(session, '会话已关闭、归档或删除。')
                 elif request_event:
                     session.state['requests'] = self.ipc.requests(session.id)
@@ -306,8 +313,106 @@ class SharedDesktopBridge(Bridge):
             raise ValueError('回应格式无效')
         return super().respond(thread_id, request_id, response)
 
+    @operation
     def message_action(self, thread_id, body):
-        raise IPCError('共享桌面模式请在 Mac 编辑消息或创建分支。')
+        action, identifier = body.get('action'), body.get('id')
+        if action not in ('edit', 'fork', 'edit-fork') or not isinstance(identifier, str):
+            raise ValueError('消息操作无效')
+        uuid.UUID(identifier)
+        text = body.get('text') if action != 'fork' else None
+        if action != 'fork' and (not isinstance(text, str) or not text.strip() or len(text) > 100000):
+            raise ValueError('请输入 1–100000 字的消息')
+        identity = {k: body.get(k) for k in ('action', 'key', 'version')}
+        identity.update(source=thread_id, text=text)
+        # Persist intent before either RPC: a timeout must never replay a revert,
+        # create a second branch, or send the edited message twice.
+        with self.message_lock:
+            entry = self.message_actions.get(identifier)
+            if entry:
+                if any(entry.get(k) != value for k, value in identity.items()):
+                    raise ValueError('同一操作标识不能用于不同内容')
+                return self._action_result(entry)
+            session = self._target(thread_id)
+            with session.action_lock:
+                with session.condition:
+                    session.timeline.update(session.view())
+                    position = session.timeline.position(body.get('key', ''))
+                    if position is None:
+                        raise ValueError('消息位置已变化，请刷新后重试')
+                    row = session.timeline.rows[position]
+                    if row['version'] != body.get('version'):
+                        raise ValueError('消息内容已变化，请重新打开编辑')
+                    if not row.get('forkable' if action == 'fork' else 'editable'):
+                        raise ValueError('此消息不支持该操作')
+                    if row.get('turnStatus') == 'inProgress' or session.state['threadRuntimeStatus']['type'] != 'idle' or self.ipc.requests(thread_id):
+                        raise ValueError('请先结束当前任务和待处理请求，再编辑或分支')
+                    if action == 'edit':
+                        if session.state.get('historyMode') != 'paginated':
+                            raise ValueError('旧版历史请使用“在新分支中继续”，原对话会保留')
+                        if session.timeline.meta['latestUserTurnId'] != row['turnId']:
+                            raise ValueError('只有最近一条消息可原地编辑，请使用编辑并新建分支')
+                    snapshot = copy.deepcopy(session.state)
+                    source_turn = next((turn for turn in snapshot['turns'] if turn['turnId'] == row['turnId']), None)
+                    source_message = next((item for item in (source_turn or {}).get('items', []) if item.get('type') == 'userMessage'), {})
+                    inputs = [{'type': 'text', 'text': text, 'text_elements': []}]
+                    inputs.extend(copy.deepcopy(item) for item in source_message.get('content', []) if item.get('type') != 'text')
+                    entry = {**identity, 'turnId': row['turnId'], 'sourceTitle': snapshot.get('title') or '未命名聊天',
+                             'status': 'unknown', 'at': time.time()}
+                # The desktop may have started work before its status event
+                # reaches us. Recheck the owner before a destructive revert.
+                current = self.ipc.request('thread/read', {'threadId': thread_id})['thread']
+                if current.get('status', {}).get('type') != 'idle' or self.ipc.requests(thread_id):
+                    raise ValueError('会话已开始新任务，请先结束任务再编辑或分支')
+                self.message_actions[identifier] = entry
+                self._save_actions()
+                if action == 'edit':
+                    self.ipc.request('thread/revert', {'threadId': thread_id, 'beforeTurnId': entry['turnId']}, timeout=90)
+                    # Do not retain the reverted tail from the saved projection.
+                    state = self._snapshot(thread_id, resume=True)
+                    with session.condition:
+                        session.saved_view = None
+                        session.state = state
+                        session.state['requests'] = self.ipc.requests(thread_id)
+                        session.connected, session.owner = True, self.ipc.client_id
+                        session.error = None
+                        session.changed()
+                    target_id = thread_id
+                else:
+                    boundary = 'lastTurnId' if action == 'fork' else 'beforeTurnId'
+                    params = {'threadId': thread_id, boundary: entry['turnId'], 'ephemeral': False,
+                              'excludeTurns': True, 'threadSource': 'user', **self._fork_settings(snapshot)}
+                    result = self.ipc.request('thread/fork', params, timeout=90)
+                    target_id = result['thread']['id']
+                    uuid.UUID(target_id)
+                    if target_id == thread_id:
+                        raise IPCError('分支结果无效，请检查桌面聊天列表')
+                    entry.update(id=target_id, status='created')
+                    self._save_actions()
+                    # Record only server-confirmed child IDs in the writable ledger.
+                    with self.create_lock:
+                        self.creations[identifier] = {'id': target_id, 'host': 'local'}
+                        self._save_creations()
+                    if action == 'fork':
+                        return self._action_result(entry)
+                    try:
+                        self.activate(target_id)
+                    except IPCError:
+                        return self._action_result(entry)
+                entry['status'] = 'unknown'
+                self._save_actions()
+                self.ipc.request('turn/start', {'threadId': target_id, 'clientUserMessageId': identifier,
+                                              'input': inputs}, timeout=90)
+                entry['status'] = 'accepted'
+                self._save_actions()
+                return self._action_result(entry)
+
+    def timeline_read(self, thread_id, mode='page', **options):
+        result = super().timeline_read(thread_id, mode, **options)
+        if 'meta' in result:
+            session = self.session(thread_id, attach=False)
+            with session.condition:
+                result['meta']['messageEditInPlace'] = (session.state or {}).get('historyMode') == 'paginated'
+        return result
 
     def full_history(self, thread_id):
         session = self.session(thread_id, background=True, attach=False)

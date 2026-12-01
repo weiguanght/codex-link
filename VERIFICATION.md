@@ -1,5 +1,16 @@
 # 验证记录
 
+## 手机消息编辑与大文件下载（2026-12-01）
+
+- 共享桌面此前直接拒绝 `message_action`，但手机仍显示编辑入口。新增 `thread/revert`／`turn/start` 的最近消息编辑，以及 `thread/fork` 的消息位置分支与编辑分支；保留原图片输入、模型配置和已确认创建记录。旧版历史与较早消息在新分支中编辑，不改写本地文件。
+- 操作意图在写入 RPC 前持久化，原内容与位置版本必须匹配；执行中、待处理请求及尚未收到状态事件的新任务均拒绝操作。同一操作标识的超时、已接受或已创建结果不会重复执行。手机先读取完整正文，提交时显示加载状态，失败通过弹窗反馈，成功立即刷新原会话或打开分支。
+- 应用户要求，本机单个附件上传、工作区导入与下载统一为 **100 MiB**。手机使用证书绑定、禁止重定向的 `URLSession.download`／文件型上传，网关按 256 KiB 分块读写，不把大文件整个加载到内存。保留该会话引用、工作区／visualizations 范围与普通文件校验；超过上限明确报错。消息附件总量仍为 100 MiB，远程 SSH 与旧网页客户端的附件上传边界不变。
+- Python 全量 **259 项通过**；新增消息操作 **8 项**、大文件路径／HTTPS 下载 **2 项**及流式传输 **5 项**，覆盖 100 MiB 上传／导入边界、超限拒绝、短传输清理、CSRF、64 MiB 完整下载、越界链接拒绝、禁止整包 `read_bytes`、过期操作与重复提交保护。日志：`build/message-edit-download-python-tests.log`。
+- iOS 模拟器原生冒烟 **27 组通过**，包括 64 MiB 文件型上传和下载的首尾字节、100 MiB 限制回读以及下载错误提示；专用 XCTest **1 项通过**，真实点击最近消息的编辑确认，验证网关拒绝弹窗、继续编辑、成功关闭并立即回显。日志：`build/message-edit-download-smoke-ui.log`、`build/native-ui-test.log`；结果：`build/ios-smoke-result.json`。
+- 使用一次性数据目录、本地模拟模型与实际共享 App Server 验证原地编辑回读、编辑分支保留原消息、旧版历史编辑分支和重试去重；所选桌面的 `0.171.0-alpha.13.2` 与 CLI `0.172.0` 均通过主流程。日志：`build/message-edit-shipped-runtime-check.log`、`build/message-edit-runtime-check.log`。未连接生产账号或重启生产网关／桌面。
+- `bash scripts/build-ios.sh` 构建成功，两种 IPA 的包完整性、arm64 架构及 TrollStore 签名检查通过；`CFBundleVersion` 为 **4**。独立交付包：`build/codex-link-0.1.0-build4-message-edit-100MB-TrollStore.ipa`；日志：`build/message-edit-download-ipa-build.log`。
+- 生效需要重新启动已更新源码的 Mac 网关，并覆盖安装 build 4 手机包；不要求重新配对。真机按钮与传输仍需用户安装后验收。
+
 ## 共享 daemon 的开始任务与永久删除（2026-11-22）
 
 - 生产桌面 `26.1117.41037` 已使用共享 WebSocket，旧 IPC 不是本次失败点。复现「开始任务：找不到会话」：共享 daemon 首个客户端为 `codex-tui` 时，后续网关新建会话沿用该来源，创建完成后的原桌面来源白名单校验抛出 `KeyError`。永久删除此前被共享模式入口明确返回 403。

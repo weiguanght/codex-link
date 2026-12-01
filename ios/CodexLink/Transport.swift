@@ -127,6 +127,17 @@ final class PinnedAPI: NSObject, URLSessionDelegate, URLSessionTaskDelegate {
     let base: URL
     let pin: String
     private(set) var session: URLSession!
+    // File transfers may take much longer than small API requests. Keep the
+    // same certificate pin and redirect policy, but stream downloads to disk.
+    lazy var transferSession: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 120
+        config.timeoutIntervalForResource = 3600
+        config.httpCookieStorage = nil
+        config.urlCache = nil
+        config.waitsForConnectivity = false
+        return URLSession(configuration: config, delegate: self, delegateQueue: nil)
+    }()
 
     init(base: URL, pin: String) {
         self.base = base
@@ -141,7 +152,7 @@ final class PinnedAPI: NSObject, URLSessionDelegate, URLSessionTaskDelegate {
         session = URLSession(configuration: config, delegate: self, delegateQueue: nil)
     }
 
-    func close() { session.invalidateAndCancel() }
+    func close() { session.invalidateAndCancel(); transferSession.invalidateAndCancel() }
 
     func urlSession(_ session: URLSession, didReceive challenge: URLAuthenticationChallenge,
                     completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {

@@ -19,7 +19,7 @@ from test_link import Interfaces, LoopbackV4Server, LinkServer, UPSTREAM, ipaddr
 from test_history import SpyBridge, database, log, message, uid, record
 from test_settings import FakeRuntime, FakeSchema
 from mac.settings import CodexSettings
-from bridge.uploads import Uploads
+from mac.file_transfers import FileUploads as Uploads
 from bridge.service import LiveSession
 from bridge.timeline import group_turn, bounded_process
 from mac import workspace_http
@@ -49,6 +49,11 @@ for relative in ('apps/client', 'apps/tools/worker'):
 
 artifact_path = project / '新版 IPA.ipa'
 artifact_path.write_bytes(b'Synthetic IPA download fixture\n')
+large_artifact = project / 'large-download.bin'
+with large_artifact.open('wb') as stream:
+    stream.write(b'LARGE_DOWNLOAD_START')
+    stream.seek(64 * 1024 * 1024)
+    stream.write(b'LARGE_DOWNLOAD_END')
 artifact_id = hashlib.sha256(str(artifact_path).encode()).hexdigest()
 preview_text = project / 'short.txt'
 preview_text.write_text('Native preview text fixture\n')
@@ -59,7 +64,7 @@ def png_chunk(kind, data):
     return struct.pack('>I', len(data)) + kind + data + struct.pack('>I', zlib.crc32(kind + data))
 preview_image.write_bytes(b'\x89PNG\r\n\x1a\n' + png_chunk(b'IHDR', struct.pack('>IIBBBBB', 2, 2, 8, 2, 0, 0, 0))
     + png_chunk(b'IDAT', zlib.compress(b'\x00\x00\x80\xff\x00\x80\xff' * 2)) + png_chunk(b'IEND', b''))
-ARTIFACTS = {hashlib.sha256(str(path).encode()).hexdigest(): path for path in (artifact_path, preview_text, preview_markdown, preview_image)}
+ARTIFACTS = {hashlib.sha256(str(path).encode()).hexdigest(): path for path in (artifact_path, preview_text, preview_markdown, preview_image, large_artifact)}
 ARTIFACT_ROWS = [{'id': key, 'reference': str(path), 'name': path.name, 'image': path.suffix == '.png'} for key, path in ARTIFACTS.items()]
 
 DB = database(home, [{'number': 1, 'cwd': str(project)}, {'number': 2, 'cwd': str(project), 'originator': 'Codex Desktop'}])
@@ -112,8 +117,14 @@ class NativeFixture(SpyBridge):
     def message_action(self, key, body):
         identifier = body['id']
         if identifier not in self.message_actions:
-            project_key = self.hosts.projects()[0]['key']
-            self.message_actions[identifier] = dict(self.create_chat(project_key, 'Synthetic branch', identifier), status='created')
+            if 'Synthetic rejected edit' in body.get('text', '') and 'Mobile edit confirmed' not in body.get('text', ''):
+                raise ValueError('Synthetic edit rejection')
+            if body.get('action') == 'edit':
+                self.user_message = body['text']; self.sequence += 1
+                self.message_actions[identifier] = {'id': key, 'host': 'local', 'status': 'accepted'}
+            else:
+                project_key = self.hosts.projects()[0]['key']
+                self.message_actions[identifier] = dict(self.create_chat(project_key, 'Synthetic branch', identifier), status='created')
         return self.message_actions[identifier]
     def activity(self, _): return []
     def timeline_read(self, key, mode='page', **options):

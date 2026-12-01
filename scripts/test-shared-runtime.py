@@ -149,6 +149,27 @@ env_key = "CODEX_LINK_TEST_API_KEY"
             assert len(bridge.view(thread_id)['turns']) == 1
             print('PASS start-task: create -> metadata -> connected timeline -> send -> completed reply; retries deduplicated', flush=True)
 
+            page = request(page_path)
+            user = next(row for row in page['rows'] if row.get('editable'))
+            edit = {'id': str(uuid.uuid4()), 'action': 'edit', 'key': page['epoch'] + '.' + user['key'],
+                    'version': user['version'], 'text': 'Edited from mobile'}
+            assert request(path + '/message-action', edit)['status'] == 'accepted'
+            assert request(path + '/message-action', edit)['status'] == 'accepted'
+            wait(lambda: bridge.view(thread_id)['turns'] and bridge.view(thread_id)['turns'][-1]['status'] == 'completed')
+            turns = bridge.view(thread_id)['turns']
+            assert len(turns) == 1 and turns[0]['messages'][0]['text'] == edit['text'], turns
+            page = request(page_path)
+            user = next(row for row in page['rows'] if row.get('editable'))
+            fork = {'id': str(uuid.uuid4()), 'action': 'edit-fork', 'key': page['epoch'] + '.' + user['key'],
+                    'version': user['version'], 'text': 'Edited in a branch'}
+            child = request(path + '/message-action', fork)['id']
+            assert child != thread_id and request(path + '/message-action', fork)['id'] == child
+            wait(lambda: bridge.view(child)['turns'] and bridge.view(child)['turns'][-1]['status'] == 'completed')
+            assert bridge.view(child)['turns'][0]['messages'][0]['text'] == fork['text']
+            assert bridge.view(thread_id)['turns'][0]['messages'][0]['text'] == edit['text']
+            assert not request('/api/session-meta/' + child)['readOnly']
+            print('PASS mobile-message-edit: revert + resend + readback; edit-fork preserves original; retries deduplicated', flush=True)
+
             # A pre-existing TUI/legacy chat remains read-only until conversion.
             legacy = owner('thread/start', {'cwd': str(root), 'ephemeral': False, 'historyMode': 'legacy'})['thread']['id']
             owner('turn/start', {'threadId': legacy, 'input': [{'type': 'text', 'text': 'Legacy fixture'}]})
@@ -158,6 +179,15 @@ env_key = "CODEX_LINK_TEST_API_KEY"
             assert not request('/api/sessions/' + legacy + '/convert', {})['readOnly']
             assert request('/api/sessions/' + legacy + '/reconnect', {'activate': True})['connected']
             assert bridge.view(legacy)['turns'][-1]['messages'][-1]['text'] == 'GATEWAY_TEST_OK'
+            legacy_page = request('/api/native/v1/threads/' + legacy + '/timeline')
+            legacy_user = next(row for row in legacy_page['rows'] if row.get('editable'))
+            legacy_edit = {'id': str(uuid.uuid4()), 'action': 'edit-fork',
+                           'key': legacy_page['epoch'] + '.' + legacy_user['key'],
+                           'version': legacy_user['version'], 'text': 'Edited legacy message in a branch'}
+            legacy_child = request('/api/sessions/' + legacy + '/message-action', legacy_edit)['id']
+            wait(lambda: bridge.view(legacy_child)['turns'] and bridge.view(legacy_child)['turns'][-1]['status'] == 'completed')
+            assert bridge.view(legacy_child)['turns'][0]['messages'][0]['text'] == legacy_edit['text']
+            assert bridge.view(legacy)['turns'][0]['messages'][0]['text'] == 'Legacy fixture'
             print('PASS existing-legacy-chat: history contract read correctly; unrelated history not implicitly activated', flush=True)
 
             # Simulate another client running a thread unknown to the gateway.
@@ -172,6 +202,8 @@ env_key = "CODEX_LINK_TEST_API_KEY"
             provider.release.set()
             wait(lambda: owner('thread/read', {'threadId': other})['thread']['status']['type'] == 'idle')
             print('PASS deletion guard: task started by another client is not interrupted or deleted', flush=True)
+
+            request('/api/workspace/delete', {'id': child, 'confirmed': True})
 
             request('/api/workspace/archive', {'id': thread_id, 'confirmed': True, 'archived': True})
             request('/api/workspace/archive', {'id': thread_id, 'confirmed': True, 'archived': False})

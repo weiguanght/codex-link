@@ -59,6 +59,32 @@ final class NativeSmoke: ObservableObject {
     @Published var result = "Testing…"
     init() { let api = NativeAPI(); self.api = api; workspace = WorkspaceModel(api: api); chat = ChatModel(api: api) }
     func require(_ value: Bool, _ message: String) throws { if !value { throw LinkError.message(message) } }
+    private func verifyLargeDownload(_ chat: ChatModel, session: LinkSession) async throws {
+        guard let large = chat.files.first(where: { $0["name"].string == "large-download.bin" }) else { throw LinkError.message("Large artifact missing") }
+        let path = "/api/sessions/\(session.id)/files/\(large["id"].string)"
+        let downloaded = try await api.download(path, query: ["host": session.host], name: large["name"].string)
+        defer { try? FileManager.default.removeItem(at: downloaded.deletingLastPathComponent()) }
+        let file = try FileHandle(forReadingFrom: downloaded)
+        defer { try? file.close() }
+        let size = try file.seekToEnd()
+        let offset: UInt64 = 64 * 1024 * 1024
+        try require(size == offset + 18, "Large download was truncated")
+        try file.seek(toOffset: 0)
+        let prefix = try file.read(upToCount: 20)
+        try require(prefix == Data("LARGE_DOWNLOAD_START".utf8), "Large download prefix differs")
+        try file.seek(toOffset: offset)
+        let suffix = try file.read(upToCount: 18)
+        try require(suffix == Data("LARGE_DOWNLOAD_END".utf8), "Large download suffix differs")
+        let uploaded = try await api.upload("/api/sessions/\(session.id)/uploads",
+                                            query: ["host": session.host, "id": UUID().uuidString.lowercased(), "name": "large-upload.bin"], file: downloaded)
+        try require(uploaded["size"].int == Int(size), "Large file-backed upload was truncated")
+        let bootstrap = try await api.value("/api/native/v1/bootstrap")
+        try require(bootstrap["limits"]["attachmentBytes"].int == 100 * 1024 * 1024 && bootstrap["limits"]["downloadBytes"].int == 100 * 1024 * 1024, "Transfer limits differ")
+        var rejected = false
+        do { _ = try await api.download("/api/sessions/\(session.id)/files/" + String(repeating: "0", count: 64), query: [:], name: "missing") }
+        catch { rejected = error.localizedDescription.contains("文件") }
+        try require(rejected, "Download HTTP errors were lost")
+    }
     private func verifyPollStopsAfterSessionClears(_ target: LinkSession) async throws {
         let pollingModel = ChatModel(api: api)
         let pollingTask = Task { await pollingModel.run(target) }
@@ -377,6 +403,8 @@ final class NativeSmoke: ObservableObject {
                 let downloaded = try await api.download("/api/sessions/\(desktop.id)/files/\(artifact["id"].string)", query: ["host": desktop.host], name: artifact["name"].string)
                 defer { try? FileManager.default.removeItem(at: downloaded.deletingLastPathComponent()) }
                 try require(try Data(contentsOf: downloaded) == Data("Synthetic IPA download fixture\n".utf8), "Artifact download bytes differ")
+                try await verifyLargeDownload(testing, session: desktop)
+                checks.append("64 MiB streamed download/upload + complete prefix/suffix + 100 MiB limits + HTTP error surfaced")
                 checks.append("highlighted Unicode/space/encoded/line references + inline code + external links + authorized artifact download")
                 let catalog = try await api.value("/api/sessions/\(desktop.id)/catalog")
                 let primaryEfforts = NativeModelEfforts(catalog: catalog, model: "gpt-5.4")
