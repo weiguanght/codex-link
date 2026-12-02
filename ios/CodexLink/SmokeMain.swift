@@ -233,6 +233,21 @@ final class NativeSmoke: ObservableObject {
         }
         try require(formulas == 3, "Inline or display formula was not typeset")
         try require(!iOSLaTeXEngine.supportsChemistry, "Expected the Light math engine")
+        let uncachedMath = iOSLaTeXEngine(cacheEntries: 0, estimatedCacheBytes: 0)
+        for _ in 0..<16 {
+            do {
+                _ = try uncachedMath.parse(#"\madeup{x}"#, useCache: false)
+                throw LinkError.message("Unsupported native formula unexpectedly succeeded")
+            } catch iOSLaTeXError.formula(let message) {
+                try require(!message.isEmpty, "Native formula error message was lost")
+            }
+            let recovered = try uncachedMath.parse(#"\dot{\boldsymbol{\xi}}=J\boldsymbol{\xi}"#,
+                                                   useCache: false)
+            try require(recovered.width > 0, "Native formula did not recover after an error")
+            iOSLaTeXEngine.shared.resetCache()
+            let reopened = NativeMarkdownText.styled(source, traits: UITraitCollection())
+            try require(reopened.string == styled.string, "Repeated formula rendering changed the message")
+        }
         let wideFormula = NativeLatexRenderer.render(#"U(\mathbf{x}+\boldsymbol{\delta}) \approx U(\mathbf{x})"#,
                                                      widthLimit: 48, fontSize: 20, textColor: .black,
                                                      display: true, displayScale: 3)

@@ -1,5 +1,11 @@
 # 验证记录
 
+## 剩余源码整合与构建复核（2026-12-01）
+
+- 将此前保留在工作区的 arm64 构建迁移、原生公式 FFI 回归测试、模拟器公式错误恢复测试及配套说明一并纳入源码，使仓库构建流程与已交付的 build 4 IPA 一致；保留此前消息编辑与 100 MiB 传输修复。
+- Python 全量 **259 项通过**（包含 7 项构建 ABI 回归），Rust Release FFI **4 项通过**；日志：`build/source-consolidation-python-tests.log`、`build/source-consolidation-rust-tests.log`。
+- 再次执行 `bash scripts/build-ios.sh` 成功，arm64 架构、两种 IPA 归档及 TrollStore 签名检查通过；当前最新安装包为 `build/codex-link-0.1.0-TrollStore.ipa`，日志：`build/source-consolidation-ipa-build.log`。安装包与日志均保留在已忽略的 `build/`，不随源码提交。
+
 ## 手机消息编辑与大文件下载（2026-12-01）
 
 - 共享桌面此前直接拒绝 `message_action`，但手机仍显示编辑入口。新增 `thread/revert`／`turn/start` 的最近消息编辑，以及 `thread/fork` 的消息位置分支与编辑分支；保留原图片输入、模型配置和已确认创建记录。旧版历史与较早消息在新分支中编辑，不改写本地文件。
@@ -10,6 +16,17 @@
 - 使用一次性数据目录、本地模拟模型与实际共享 App Server 验证原地编辑回读、编辑分支保留原消息、旧版历史编辑分支和重试去重；所选桌面的 `0.171.0-alpha.13.2` 与 CLI `0.172.0` 均通过主流程。日志：`build/message-edit-shipped-runtime-check.log`、`build/message-edit-runtime-check.log`。未连接生产账号或重启生产网关／桌面。
 - `bash scripts/build-ios.sh` 构建成功，两种 IPA 的包完整性、arm64 架构及 TrollStore 签名检查通过；`CFBundleVersion` 为 **4**。独立交付包：`build/codex-link-0.1.0-build4-message-edit-100MB-TrollStore.ipa`；日志：`build/message-edit-download-ipa-build.log`。
 - 生效需要重新启动已更新源码的 Mac 网关，并覆盖安装 build 4 手机包；不要求重新配对。真机按钮与传输仍需用户安装后验收。
+
+## 打开会话时的公式渲染闪退（2026-11-22）
+
+- 用户真机 iOS 16.5.1 的报告为前台 `CodexLink` 的 `EXC_BAD_ACCESS`／`SIGSEGV`，发生于消息单元格测量中的 `iOSLaTeXEngine.layout`。报告主程序 UUID `9439B007-125B-3336-8F82-FA58CD1505CD` 与此前 build 1 的 arm64e IPA 完全相同，不是网关断线或内存压力终止。
+- 将报告 LR 按该二进制的加载地址还原，精确对应 `ios_latex_layout` 中 `LAST_ERROR` 的 TLS resolver 调用之后（`0x1005a64c0`）。Rust 1.95 的实验性 `arm64e-apple-ios` 产物使用 `ldr x8, [x0]; blr x8`，但系统返回带认证签名的 `tlv_get_addr` 指针；相同目标下 Xcode 15.2 的 Clang 使用 `blraaz`。报告中的 TLS 符号、带签名的寄存器值及非法指令地址与该调用一致。证据保留于 `build/ios-crash-20261122/` 的崩溃摘要、匹配的旧二进制和 Rust／Clang 汇编。
+- 经用户确认，真机应用与 Rust 静态库统一改为标准 arm64／受支持的 `aarch64-apple-ios`。保留 iOS-LaTeX Light 原生公式渲染及原文复制，不改写架构标记、不混合 ABI，也不只删除 `LAST_ERROR` 掩盖 Rust 标准库仍存在的 HashMap、panic 与 TLS 析构路径。构建脚本在调用 Cargo 前拒绝 arm64e／混合真机 ABI，并核对每片静态库及最终应用架构。
+- 新增构建回归 **7 项通过**，覆盖真机／双架构模拟器映射、arm64e 与混合 ABI 的提前拒绝、静态库架构不符及 Cargo 失败时不覆盖既有产物。其中 3 项针对旧构建脚本实际失败、针对修复脚本通过。Rust Release FFI **4 项通过**（含 3 项新增回归），覆盖 64 次有效／无效公式交替、输入边界、跨线程错误隔离和线程退出；这些宿主测试不代表 iPhone 指针认证已实测。日志：`build/ios-crash-20261122/build-tests.log`、`baseline-regressions.log`、`rust-tests.log`。
+- Python 全量 **195 项中 194 项通过**，唯一失败仍为此前的 `vendor/codex-mobile-bridge/bridge/create.py` 上游快照哈希不匹配；本次未修改该文件或快照期望值。日志：`build/ios-crash-20261122/python-tests.log`。
+- `bash scripts/build-ios.sh` 的 arm64 Release 构建成功；解包确认主程序、Rust 静态库和 Runestone 对象均为 arm64，最低系统为 iOS 16.0，build 为 2。新主程序 UUID 为 `54BC43D1-5974-392F-83EC-750EFC97170C`，与崩溃的 build 1 不同。两种 IPA 的压缩包及 SHA-256、包内 TrollStore 签名校验通过，entitlements 与旧包及源配置完全一致。构建日志 `build/ios-crash-20261122/ios-build.log`，详细校验 `package-verification.json`；为防止拿错旧同名包，另外提供内容一致的 `build/codex-link-0.1.0-build2-arm64-TrollStore.ipa`。
+- 校验时生产桌面 PID `16747`、daemon PID `93649`、网关 PID `26689` 均仍存活；本次未重启任何 Mac 网关或桌面进程。
+- `CFBundleVersion` 升为 2；Bundle ID、版本号 0.1.0、TrollStore entitlements 和配对存储保持不变。修复需要覆盖安装新手机包；无需重启网关、退出桌面 Codex 或重新配对。真机再次打开会话仍需用户安装后验收。
 
 ## 共享 daemon 的开始任务与永久删除（2026-11-22）
 

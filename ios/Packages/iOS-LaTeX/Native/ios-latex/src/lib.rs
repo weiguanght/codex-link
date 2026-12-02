@@ -62,7 +62,8 @@ fn layout_list(latex: &str, style: i32, color: IOSLaTeXColor) -> Result<DisplayL
 }
 
 /// # Safety
-/// For nonempty input, utf8 must point to length initialized bytes for this call.
+/// A non-null utf8 must point to length initialized bytes for this call.
+/// Null input is rejected unless length is zero.
 #[no_mangle]
 pub unsafe extern "C" fn ios_latex_layout(
     utf8: *const u8,
@@ -253,8 +254,109 @@ fn encode(list: &DisplayList) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::CStr;
     use std::hint::black_box;
+    use std::sync::{Arc, Barrier};
     use std::time::Instant;
+
+    const BLACK: IOSLaTeXColor = IOSLaTeXColor {
+        r: 0.0,
+        g: 0.0,
+        b: 0.0,
+        a: 1.0,
+    };
+
+    fn last_error() -> Option<String> {
+        let message = ios_latex_last_error();
+        if message.is_null() {
+            None
+        } else {
+            Some(unsafe { CStr::from_ptr(message) }.to_str().unwrap().into())
+        }
+    }
+
+    fn assert_layout(source: &str) {
+        let result = unsafe { ios_latex_layout(source.as_ptr(), source.len(), 1, BLACK) };
+        assert!(!result.data.is_null(), "{}: {:?}", source, last_error());
+        let bytes = unsafe { std::slice::from_raw_parts(result.data, result.length) };
+        assert_eq!(&bytes[..4], b"NMT\x01");
+        assert!(result.length >= 32);
+        assert_eq!(last_error(), None);
+        unsafe { ios_latex_free(result) };
+    }
+
+    #[test]
+    fn ffi_repeated_layout_and_error_recovery() {
+        for _ in 0..64 {
+            assert_layout(r"\dot{\boldsymbol{\xi}}=J\boldsymbol{\xi}");
+            let invalid = r"\madeup{x}";
+            let result = unsafe { ios_latex_layout(invalid.as_ptr(), invalid.len(), 1, BLACK) };
+            assert!(result.data.is_null());
+            assert_eq!(result.length, 0);
+            assert!(last_error().is_some_and(|message| !message.is_empty()));
+            unsafe { ios_latex_free(result) };
+            assert_layout(r"x^2+\frac{1}{2}");
+        }
+    }
+
+    #[test]
+    fn ffi_rejects_bad_input_and_recovers() {
+        let oversized = vec![b'x'; MAX_INPUT_BYTES + 1];
+        let invalid_utf8 = [0xff];
+        let results = [
+            unsafe { ios_latex_layout(oversized.as_ptr(), oversized.len(), 0, BLACK) },
+            unsafe { ios_latex_layout(invalid_utf8.as_ptr(), invalid_utf8.len(), 0, BLACK) },
+            unsafe { ios_latex_layout(ptr::null(), 1, 0, BLACK) },
+            unsafe { ios_latex_layout(ptr::null(), 0, 2, BLACK) },
+            unsafe {
+                ios_latex_layout(
+                    ptr::null(),
+                    0,
+                    0,
+                    IOSLaTeXColor {
+                        r: f32::NAN,
+                        ..BLACK
+                    },
+                )
+            },
+        ];
+        for result in results {
+            assert!(result.data.is_null());
+            assert_eq!(result.length, 0);
+            unsafe { ios_latex_free(result) };
+        }
+        assert_layout("x");
+    }
+
+    #[test]
+    fn ffi_errors_are_thread_local_and_thread_exit_is_safe() {
+        let barrier = Arc::new(Barrier::new(2));
+        let workers: Vec<_> = [0, 2]
+            .into_iter()
+            .map(|style| {
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    let length = usize::from(style == 0);
+                    let result = unsafe { ios_latex_layout(ptr::null(), length, style, BLACK) };
+                    assert!(result.data.is_null());
+                    barrier.wait();
+                    assert_eq!(
+                        last_error().as_deref(),
+                        Some(if style == 0 {
+                            "Missing UTF-8 input"
+                        } else {
+                            "Invalid layout style"
+                        })
+                    );
+                    unsafe { ios_latex_free(result) };
+                    assert_layout(r"\frac{a}{b}");
+                })
+            })
+            .collect();
+        for worker in workers {
+            worker.join().unwrap();
+        }
+    }
 
     #[test]
     fn benchmark_transport() {
